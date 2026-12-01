@@ -1,0 +1,6 @@
+{
+  "name": "FrameFlow",
+  "description": "Batch image preparation, resizing, compression, and format conversion SaaS for creators and online businesses.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
