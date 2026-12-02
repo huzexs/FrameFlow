@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, Check, CheckCircle2, ExternalLink, Loader2 } from 'lucide-react';
 import { PRICING_CONFIG, formatMinorCurrency } from '../config/plans';
 import { useApp } from '../context/AppContext';
+import { apiFetch } from '../platform';
 
 export function BillingPage() {
   const { firebaseUser, account, capabilities, getIdToken, refreshAccount, navigate, isOnline } = useApp();
@@ -28,7 +29,7 @@ export function BillingPage() {
       setLoading(true);
       try {
         const token = await getIdToken();
-        const res = await fetch('/api/billing/verify', {
+        const res = await apiFetch('/api/billing/verify', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -73,7 +74,7 @@ export function BillingPage() {
     setStatusMessage(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/billing/checkout', {
+      const res = await apiFetch('/api/billing/checkout', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -115,7 +116,7 @@ export function BillingPage() {
     setStatusMessage(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/billing/portal', {
+      const res = await apiFetch('/api/billing/portal', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -140,7 +141,7 @@ export function BillingPage() {
     setStatusMessage(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/billing/cancel', {
+      const res = await apiFetch('/api/billing/cancel', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });

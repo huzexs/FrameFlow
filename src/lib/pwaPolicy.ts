@@ -1,3 +1,5 @@
+import { validateAndNormalizeApiBaseUrl } from '../platform/apiConfig.ts';
+
 export interface InstallPlatformInput {
   userAgent: string;
   platform?: string;
@@ -90,11 +92,85 @@ const FORBIDDEN_HOST_PATTERNS = [
   /\.amazonaws\.com$/i,
 ];
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesExternalApiBaseUrl(
+  parsedUrl: URL,
+  currentOrigin: string,
+  apiBaseUrl?: string | null
+): boolean {
+  const trimmed = (apiBaseUrl ?? '').trim();
+  if (!trimmed) {
+    return false;
+  }
+
+  let parsedBase: URL;
+  try {
+    const config = validateAndNormalizeApiBaseUrl(trimmed);
+    if (config.mode !== 'external' || !config.baseUrl) {
+      return false;
+    }
+    parsedBase = new URL(config.baseUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsedUrl.origin !== parsedBase.origin) {
+    return false;
+  }
+
+  const basePath = parsedBase.pathname.replace(/\/+$/, '');
+  if (!basePath) {
+    // Dedicated external API origin: exclude all endpoints on that origin from caching,
+    // while avoiding blocking non-API static paths if apiBaseUrl equals currentOrigin.
+    return parsedBase.origin !== currentOrigin;
+  }
+
+  return parsedUrl.pathname === basePath || parsedUrl.pathname.startsWith(`${basePath}/`);
+}
+
+/**
+ * Builds a serializable RegExp for Workbox runtimeCaching so any separate
+ * VITE_API_BASE_URL origin (and optional base path) is always NetworkOnly.
+ */
+export function buildExternalApiUrlPattern(
+  apiBaseUrl?: string | null,
+  currentOrigin?: string | null
+): RegExp | null {
+  const config = validateAndNormalizeApiBaseUrl(apiBaseUrl);
+  if (config.mode !== 'external' || !config.baseUrl) {
+    return null;
+  }
+
+  const parsedBase = new URL(config.baseUrl);
+  const basePath = parsedBase.pathname.replace(/\/+$/, '');
+  if (!basePath && currentOrigin) {
+    try {
+      if (parsedBase.origin === new URL(currentOrigin).origin) {
+        return null;
+      }
+    } catch {
+      // ignore invalid optional currentOrigin
+    }
+  }
+
+  const escapedOrigin = escapeRegexLiteral(parsedBase.origin);
+  const escapedPath = basePath ? escapeRegexLiteral(basePath) : '';
+
+  return new RegExp(`^${escapedOrigin}${escapedPath}(?:/|\\?|#|$)`, 'i');
+}
+
 /**
  * Pure cache-security classifier used in unit tests and policy checks to verify
  * sensitive endpoints and private storage URLs are strictly excluded from caching.
  */
-export function isForbiddenCacheUrl(rawUrl: string, currentOrigin: string): boolean {
+export function isForbiddenCacheUrl(
+  rawUrl: string,
+  currentOrigin: string,
+  apiBaseUrl?: string | null
+): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl, currentOrigin);
@@ -102,14 +178,16 @@ export function isForbiddenCacheUrl(rawUrl: string, currentOrigin: string): bool
     return true;
   }
 
-  if (parsed.origin === currentOrigin) {
-    if (parsed.pathname.startsWith('/api/') || parsed.pathname === '/api') {
-      return true;
-    }
-    if (parsed.pathname.startsWith('/__/')) {
-      return true;
-    }
-    return false;
+  if (parsed.pathname === '/api' || parsed.pathname.startsWith('/api/')) {
+    return true;
+  }
+
+  if (parsed.origin === currentOrigin && parsed.pathname.startsWith('/__/')) {
+    return true;
+  }
+
+  if (matchesExternalApiBaseUrl(parsed, currentOrigin, apiBaseUrl)) {
+    return true;
   }
 
   return FORBIDDEN_HOST_PATTERNS.some((pattern) => pattern.test(parsed.hostname));

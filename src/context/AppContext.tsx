@@ -1,8 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { auth, logoutUser } from '../lib/firebase';
 import { PRICING_CONFIG, type PlanDefinition } from '../config/plans';
 import type { BatchSettingsSnapshot } from '../db/schema';
+import { apiFetch, getAuthAdapter, type AuthSessionUser } from '../platform';
 
 export interface BatchAssetRecord {
   id: string;
@@ -63,6 +62,7 @@ export interface AccountSummary {
     monthlyLimit: number;
     remaining: number;
     totalProcessed: number;
+    totalBatches?: number;
   };
   subscription: {
     id: string;
@@ -81,7 +81,10 @@ export interface PublicCapabilities {
   stripeEnabled: boolean;
   paystackEnabled: boolean;
   primaryBillingProvider: 'stripe' | 'paystack';
-  retentionDays: number;
+  retentionPolicy: {
+    freeDays: number;
+    proDays: number;
+  };
 }
 
 export type AppRoute =
@@ -104,7 +107,7 @@ interface AppContextValue {
   navigate: (to: AppRoute) => void;
   theme: 'dark' | 'light';
   toggleTheme: () => void;
-  firebaseUser: FirebaseUser | null;
+  firebaseUser: AuthSessionUser | null;
   authLoading: boolean;
   getIdToken: () => Promise<string | null>;
   account: AccountSummary | null;
@@ -152,7 +155,7 @@ const AppContext = createContext<AppContextValue | null>(null);
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [route, setRoute] = useState<AppRoute>(() => resolveInitialRoute());
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<AuthSessionUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [account, setAccount] = useState<AccountSummary | null>(null);
   const [accountLoading, setAccountLoading] = useState(false);
@@ -168,7 +171,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     stripeEnabled: false,
     paystackEnabled: false,
     primaryBillingProvider: 'stripe',
-    retentionDays: 30,
+    retentionPolicy: {
+      freeDays: PRICING_CONFIG.plans.free.retentionDays,
+      proDays: PRICING_CONFIG.plans.pro.retentionDays,
+    },
   });
 
   useEffect(() => {
@@ -211,7 +217,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    fetch('/api/public/config')
+    apiFetch('/api/public/config')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.capabilities) {
@@ -230,12 +236,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const getIdToken = useCallback(async () => {
-    if (!auth.currentUser) return null;
-    return auth.currentUser.getIdToken();
+    return getAuthAdapter().getIdToken();
   }, []);
 
   const refreshAccount = useCallback(async () => {
-    if (!auth.currentUser) {
+    const authAdapter = getAuthAdapter();
+    if (!authAdapter.getCurrentUser()) {
       setAccount(null);
       setAccountError(null);
       return;
@@ -243,8 +249,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAccountLoading(true);
     setAccountError(null);
     try {
-      const token = await auth.currentUser.getIdToken();
-      const res = await fetch('/api/me', {
+      const token = await authAdapter.getIdToken();
+      if (!token) {
+        setAccount(null);
+        setAccountError(null);
+        return;
+      }
+      const res = await apiFetch('/api/me', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
@@ -264,7 +275,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const unsub = getAuthAdapter().onAuthStateChanged((user) => {
       setFirebaseUser(user);
       setAuthLoading(false);
       if (user) {
@@ -279,19 +290,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
       const next = prev === 'dark' ? 'light' : 'dark';
-      if (auth.currentUser) {
-        auth.currentUser
+      const authAdapter = getAuthAdapter();
+      if (authAdapter.getCurrentUser()) {
+        authAdapter
           .getIdToken()
-          .then((token) =>
-            fetch('/api/me/preferences', {
+          .then((token) => {
+            if (!token) return;
+            return apiFetch('/api/me/preferences', {
               method: 'PATCH',
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
               body: JSON.stringify({ themePreference: next }),
-            })
-          )
+            });
+          })
           .catch(() => undefined);
       }
       return next;
@@ -299,7 +312,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signOut = useCallback(async () => {
-    await logoutUser();
+    await getAuthAdapter().signOut();
     setAccount(null);
     navigate('/');
   }, [navigate]);

@@ -24,9 +24,11 @@ import {
 } from '../lib/imageValidation';
 import { ImageProcessingPool, inspectImageFile, type ProcessedImageResult } from '../lib/imageEngine';
 import { evaluateQuotaPreflight, resolveEffectiveBatchBounds } from '../lib/offlinePolicy';
+import { buildPostBatchNotice } from '../lib/workspaceSaveStatus';
 import { buildBatchZipArchive, triggerBlobDownload } from '../lib/zipExport';
 import { getActivePlanForSession, useApp } from '../context/AppContext';
 import { EN_COPY } from '../i18n/en';
+import { apiFetch } from '../platform';
 
 interface QueueItem {
   id: string;
@@ -289,7 +291,7 @@ export function WorkspacePage() {
       isOnline,
       getToken: getIdToken,
       fetchQuota: async (token) => {
-        const quotaRes = await fetch('/api/batches/check-quota', {
+        const quotaRes = await apiFetch('/api/batches/check-quota', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -344,6 +346,38 @@ export function WorkspacePage() {
 
     const batchIdClient = crypto.randomUUID();
     const idempotencyKey = `batch-${batchIdClient}`;
+    const presignedAssetIds: string[] = [];
+    const uploadedAssetIds: string[] = [];
+    const failedPutAssetIds: string[] = [];
+    let cloudUploadAttempted = false;
+
+    const cleanupPendingBatchUploads = async (
+      token: string,
+      targetBatchId: string,
+      assetIds?: string[]
+    ) => {
+      try {
+        await apiFetch('/api/storage/abandon-upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(
+            assetIds && assetIds.length > 0
+              ? { batchId: targetBatchId, assetIds }
+              : { batchId: targetBatchId }
+          ),
+          keepalive: true,
+        });
+      } catch (cleanupErr) {
+        console.warn(
+          'Best-effort pending upload cleanup deferred to scheduled recovery:',
+          cleanupErr
+        );
+      }
+    };
+
     const completedAssetsForServer: Array<{
       id: string;
       originalFilename: string;
@@ -366,7 +400,6 @@ export function WorkspacePage() {
 
     for (let i = 0; i < targets.length; i += 1) {
       if (cancelRequestedRef.current) {
-        setBatchNotice({ type: 'info', text: 'Batch processing cancelled.' });
         break;
       }
 
@@ -395,8 +428,10 @@ export function WorkspacePage() {
         let storageProvider: 'r2' | 's3' | 'client_only' = 'client_only';
 
         if (decision.allowCloudUpload && authToken && capabilities.storageEnabled) {
+          cloudUploadAttempted = true;
+          let issuedPresign = false;
           try {
-            const presignRes = await fetch('/api/storage/presign-upload', {
+            const presignRes = await apiFetch('/api/storage/presign-upload', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -413,21 +448,35 @@ export function WorkspacePage() {
               const presignData = (await presignRes.json()) as {
                 enabled: boolean;
                 storageKey: string | null;
+                storageProvider?: 'r2' | 's3' | 'client_only';
+                contentType?: string;
                 uploadUrl?: string;
               };
               if (presignData.enabled && presignData.uploadUrl && presignData.storageKey) {
+                issuedPresign = true;
+                presignedAssetIds.push(item.id);
+                const uploadContentType = presignData.contentType || processed.outputMime;
                 const putRes = await fetch(presignData.uploadUrl, {
                   method: 'PUT',
-                  headers: { 'Content-Type': processed.outputMime },
+                  headers: { 'Content-Type': uploadContentType },
                   body: processed.outputBlob,
                 });
                 if (putRes.ok) {
                   storageKey = presignData.storageKey;
-                  storageProvider = 'r2';
+                  storageProvider =
+                    presignData.storageProvider === 'r2' || presignData.storageProvider === 's3'
+                      ? presignData.storageProvider
+                      : 's3';
+                  uploadedAssetIds.push(item.id);
+                } else {
+                  failedPutAssetIds.push(item.id);
                 }
               }
             }
           } catch (uploadErr) {
+            if (issuedPresign) {
+              failedPutAssetIds.push(item.id);
+            }
             console.warn('Optional cloud storage upload failed; keeping local export ready:', uploadErr);
           }
         }
@@ -489,20 +538,42 @@ export function WorkspacePage() {
       setProcessedProgress({ done: completedCount, total: targets.length });
     }
 
-    if (
+    const succeededLocallyCount = completedAssetsForServer.filter(
+      (a) => a.status === 'completed'
+    ).length;
+
+    if (cancelRequestedRef.current) {
+      if (presignedAssetIds.length > 0 && authToken) {
+        await cleanupPendingBatchUploads(authToken, batchIdClient);
+      }
+      setBatchNotice(
+        buildPostBatchNotice({
+          storageEnabled: capabilities.storageEnabled,
+          allowHistorySync: decision.allowHistorySync,
+          offlineMode: decision.mode === 'offline_unverified',
+          isSignedIn: Boolean(firebaseUser),
+          isOnline,
+          cancelled: true,
+          completedCount: succeededLocallyCount,
+          uploadedCount: uploadedAssetIds.length,
+          cloudUploadAttempted,
+          saveSucceeded: false,
+        })
+      );
+    } else if (
       decision.allowHistorySync &&
       authToken &&
-      completedAssetsForServer.length > 0 &&
-      !cancelRequestedRef.current
+      completedAssetsForServer.length > 0
     ) {
       try {
-        const saveRes = await fetch('/api/batches', {
+        const saveRes = await apiFetch('/api/batches', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${authToken}`,
           },
           body: JSON.stringify({
+            batchId: batchIdClient,
             idempotencyKey,
             title: batchTitle.trim() || `${getPresetById(selectedPresetId).name} Batch`,
             presetId: selectedPresetId,
@@ -521,48 +592,89 @@ export function WorkspacePage() {
           }),
         });
         if (saveRes.ok) {
+          if (failedPutAssetIds.length > 0) {
+            void cleanupPendingBatchUploads(authToken, batchIdClient, failedPutAssetIds);
+          }
           await refreshAccount();
-          setBatchNotice({
-            type: 'info',
-            text: capabilities.storageEnabled
-              ? 'Batch processed and saved to your cloud history.'
-              : 'Batch processed and usage logged to your account. Download files below.',
-          });
+          setBatchNotice(
+            buildPostBatchNotice({
+              storageEnabled: capabilities.storageEnabled,
+              allowHistorySync: true,
+              offlineMode: false,
+              isSignedIn: Boolean(firebaseUser),
+              isOnline,
+              cancelled: false,
+              completedCount: succeededLocallyCount,
+              uploadedCount: uploadedAssetIds.length,
+              cloudUploadAttempted,
+              saveSucceeded: true,
+            })
+          );
         } else {
+          if (presignedAssetIds.length > 0) {
+            await cleanupPendingBatchUploads(authToken, batchIdClient);
+          }
           const errData = await saveRes.json().catch(() => ({}));
-          setBatchNotice({
-            type: 'error',
-            text:
-              errData.error ||
-              'Processed images are ready for local download below, but account history sync failed.',
-          });
+          setBatchNotice(
+            buildPostBatchNotice({
+              storageEnabled: capabilities.storageEnabled,
+              allowHistorySync: true,
+              offlineMode: false,
+              isSignedIn: Boolean(firebaseUser),
+              isOnline,
+              cancelled: false,
+              completedCount: succeededLocallyCount,
+              uploadedCount: uploadedAssetIds.length,
+              cloudUploadAttempted,
+              saveSucceeded: false,
+              saveErrorMessage:
+                errData.error ||
+                'Processed images are ready for local download below, but account history sync failed.',
+            })
+          );
         }
       } catch {
-        setBatchNotice({
-          type: 'error',
-          text: 'Processed images are ready for local download or ZIP export below, but account history sync failed due to network error.',
-        });
+        if (presignedAssetIds.length > 0) {
+          await cleanupPendingBatchUploads(authToken, batchIdClient);
+        }
+        setBatchNotice(
+          buildPostBatchNotice({
+            storageEnabled: capabilities.storageEnabled,
+            allowHistorySync: true,
+            offlineMode: false,
+            isSignedIn: Boolean(firebaseUser),
+            isOnline,
+            cancelled: false,
+            completedCount: succeededLocallyCount,
+            uploadedCount: uploadedAssetIds.length,
+            cloudUploadAttempted,
+            saveSucceeded: false,
+            saveErrorMessage:
+              'Processed images are ready for local download or ZIP export below, but account history sync failed due to network error.',
+          })
+        );
       }
-    } else if (
-      decision.mode === 'offline_unverified' &&
-      completedAssetsForServer.some((a) => a.status === 'completed') &&
-      !cancelRequestedRef.current
-    ) {
+    } else {
       const capDetails =
         bounds.truncatedByOfflineCap || bounds.clampedDimensionsByOfflineCap
           ? ` Processed within offline standard bounds (up to ${bounds.maxFilesToProcess} images, ${clampedWidth}×${clampedHeight} px); Pro quota and cloud limits require online verification.`
           : '';
-      setBatchNotice({
-        type: 'info',
-        text: `Processed ${completedAssetsForServer.filter((a) => a.status === 'completed').length} image(s) locally and ready for device download or ZIP export. Online quota verification, cloud uploads, and history sync are unavailable offline.${capDetails}`,
+      const notice = buildPostBatchNotice({
+        storageEnabled: capabilities.storageEnabled,
+        allowHistorySync: false,
+        offlineMode: decision.mode === 'offline_unverified',
+        isSignedIn: Boolean(firebaseUser),
+        isOnline,
+        cancelled: false,
+        completedCount: succeededLocallyCount,
+        uploadedCount: uploadedAssetIds.length,
+        cloudUploadAttempted,
+        saveSucceeded: false,
+        offlineCapDetails: capDetails,
       });
-    } else if (!firebaseUser && completedAssetsForServer.some((a) => a.status === 'completed')) {
-      setBatchNotice({
-        type: 'info',
-        text: isOnline
-          ? 'Batch processed in local workspace. Sign in to save batch history and track monthly usage.'
-          : 'Batch processed locally in offline guest mode. Download files or ZIP archive below.',
-      });
+      if (notice) {
+        setBatchNotice(notice);
+      }
     }
 
     setIsProcessing(false);

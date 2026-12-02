@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildExternalApiUrlPattern,
   detectInstallPlatform,
   evaluateServiceWorkerUpdatePrompt,
   isCacheableSampleAssetPath,
@@ -66,13 +67,26 @@ test('evaluateServiceWorkerUpdatePrompt never auto-reloads and defers while batc
   assert.equal(idle.deferredReason, null);
 });
 
-test('isForbiddenCacheUrl rejects API, auth, billing, and private cloud storage endpoints', () => {
+test('isForbiddenCacheUrl rejects API, auth, billing, and private cloud storage endpoints across same and external origins', () => {
   const origin = 'https://frameflow.app';
+  const externalApiBase = 'https://api.frameflow.app';
+  const prefixedApiBase = 'https://gateway.example.com/ff-backend';
+
   assert.equal(isForbiddenCacheUrl('/api/me', origin), true);
+  assert.equal(isForbiddenCacheUrl('/api', origin), true);
   assert.equal(isForbiddenCacheUrl('/api/batches/check-quota', origin), true);
   assert.equal(isForbiddenCacheUrl('/api/billing/checkout', origin), true);
   assert.equal(isForbiddenCacheUrl('/api/account/export', origin), true);
   assert.equal(isForbiddenCacheUrl('/__/auth/handler', origin), true);
+  assert.equal(isForbiddenCacheUrl('https://api.frameflow.app/api/me', origin), true);
+  assert.equal(
+    isForbiddenCacheUrl('https://api.frameflow.app/health', origin, externalApiBase),
+    true
+  );
+  assert.equal(
+    isForbiddenCacheUrl('https://gateway.example.com/ff-backend/v1/me', origin, prefixedApiBase),
+    true
+  );
   assert.equal(
     isForbiddenCacheUrl('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword', origin),
     true
@@ -89,9 +103,31 @@ test('isForbiddenCacheUrl rejects API, auth, billing, and private cloud storage 
     true
   );
 
-  // Public local assets remain allowed
-  assert.equal(isForbiddenCacheUrl('/manifest.webmanifest', origin), false);
-  assert.equal(isForbiddenCacheUrl('/src/assets/images/sample_product_watch_1796137905786.jpg', origin), false);
+  // Public local assets remain allowed even when external API base URL is configured
+  assert.equal(isForbiddenCacheUrl('/manifest.webmanifest', origin, externalApiBase), false);
+  assert.equal(
+    isForbiddenCacheUrl('/src/assets/images/sample_product_watch_1796137905786.jpg', origin, externalApiBase),
+    false
+  );
+  assert.equal(isForbiddenCacheUrl('/manifest.webmanifest', origin, origin), false);
   assert.equal(isCacheableSampleAssetPath('/src/assets/images/sample_product_watch_1796137905786.jpg'), true);
   assert.equal(isCacheableSampleAssetPath('/api/assets/123/download'), false);
+});
+
+test('buildExternalApiUrlPattern generates a Workbox-safe regex for external API origins without matching lookalike hosts', () => {
+  assert.equal(buildExternalApiUrlPattern(''), null);
+  assert.equal(buildExternalApiUrlPattern('https://frameflow.app', 'https://frameflow.app'), null);
+
+  const rootPattern = buildExternalApiUrlPattern('https://api.frameflow.app', 'https://frameflow.app');
+  assert.ok(rootPattern instanceof RegExp);
+  assert.equal(rootPattern.test('https://api.frameflow.app/api/me'), true);
+  assert.equal(rootPattern.test('https://api.frameflow.app/health'), true);
+  assert.equal(rootPattern.test('https://api.frameflow.app.evil.com/api/me'), false);
+  assert.equal(rootPattern.test('https://frameflow.app/src/assets/images/sample.jpg'), false);
+
+  const prefixedPattern = buildExternalApiUrlPattern('https://gateway.example.com/v1/api/');
+  assert.ok(prefixedPattern instanceof RegExp);
+  assert.equal(prefixedPattern.test('https://gateway.example.com/v1/api/me'), true);
+  assert.equal(prefixedPattern.test('https://gateway.example.com/v1/api-docs'), false);
+  assert.equal(prefixedPattern.test('https://gateway.example.com/static/logo.png'), false);
 });

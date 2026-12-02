@@ -136,7 +136,7 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
     hasWorker: typeof Worker !== 'undefined',
     hasOffscreenCanvas: typeof OffscreenCanvas !== 'undefined',
     hasWebShareFiles,
-    hasBeforeInstallPromptSupport: hasWindow && 'BeforeInstallPromptEvent' in window,
+    hasBeforeInstallPromptSupport: hasWindow && 'onbeforeinstallprompt' in window,
     hasNativeAuthAdapter: registryState.auth !== null,
     hasNativeNavigationAdapter: registryState.navigation !== null,
   });

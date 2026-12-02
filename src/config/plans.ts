@@ -93,3 +93,49 @@ export function getEffectivePlanTier(
   }
   return 'free';
 }
+
+/**
+ * Computes effective cloud retention days for a plan tier.
+ * Uses the plan's advertised retention (Free: 7 days, Pro: 90 days) and
+ * optionally extends it to an operator-configured minimum floor without
+ * ever shortening advertised user entitlements.
+ */
+export function resolveRetentionDays(
+  planTier: PlanTier,
+  minimumRetentionDays?: number | null
+): number {
+  const planDays = PRICING_CONFIG.plans[planTier].retentionDays;
+  if (
+    typeof minimumRetentionDays === 'number' &&
+    Number.isInteger(minimumRetentionDays) &&
+    minimumRetentionDays > 0
+  ) {
+    return Math.max(planDays, minimumRetentionDays);
+  }
+  return planDays;
+}
+
+export function computeAssetExpiresAt(params: {
+  planTier: PlanTier;
+  minimumRetentionDays?: number | null;
+  now?: Date;
+}): Date {
+  const retentionDays = resolveRetentionDays(params.planTier, params.minimumRetentionDays);
+  const expiresAt = params.now ? new Date(params.now.getTime()) : new Date();
+  expiresAt.setUTCDate(expiresAt.getUTCDate() + retentionDays);
+  return expiresAt;
+}
+
+export function isAssetExpired(
+  expiresAt: Date | string | null | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!expiresAt) {
+    return false;
+  }
+  const parsed = typeof expiresAt === 'string' ? new Date(expiresAt) : expiresAt;
+  if (Number.isNaN(parsed.getTime())) {
+    return true;
+  }
+  return parsed.getTime() <= now.getTime();
+}

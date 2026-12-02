@@ -2,7 +2,9 @@ import React, { useState } from 'react';
 import { ArrowRight, Download, Loader2, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatBytes } from '../lib/imageValidation';
+import { buildDashboardStats, isHistoryAssetExpired } from '../lib/historyState';
 import { formatMinorCurrency } from '../config/plans';
+import { apiFetch } from '../platform';
 
 export function DashboardPage() {
   const {
@@ -79,20 +81,23 @@ export function DashboardPage() {
     );
   }
 
-  const usage = account?.usage;
+  const stats = buildDashboardStats(account);
   const plan = account?.plan;
-  const batches = account?.batches ?? [];
+  const batches = stats.recentBatches;
 
   const handleDownloadCloudAsset = async (assetId: string) => {
     setBusyId(assetId);
     setActionError(null);
     try {
       const token = await getIdToken();
-      const res = await fetch(`/api/assets/${assetId}/download`, {
+      const res = await apiFetch(`/api/assets/${assetId}/download`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = (await res.json()) as { url?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
       if (!res.ok || !data.url) {
+        if (res.status === 410 || res.status === 404) {
+          void refreshAccount();
+        }
         throw new Error(data.error || 'Download link unavailable.');
       }
       const a = document.createElement('a');
@@ -113,7 +118,7 @@ export function DashboardPage() {
     setActionError(null);
     try {
       const token = await getIdToken();
-      const res = await fetch(`/api/batches/${batchId}`, {
+      const res = await apiFetch(`/api/batches/${batchId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -132,7 +137,7 @@ export function DashboardPage() {
   return (
     <div className="space-y-8">
       {/* Quick-start onboarding banner for new accounts */}
-      {account && !account.user.onboardingCompleted && batches.length === 0 && (
+      {stats.isNewEmptyAccount && (
         <div className="rounded-xl border border-accent/40 bg-surface p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <h2 className="font-display text-lg font-bold text-ink">
@@ -158,23 +163,29 @@ export function DashboardPage() {
         <div className="rounded-xl border border-hairline bg-surface p-5 space-y-1">
           <p className="text-xs text-ink-muted">Total Images Processed</p>
           <p className="font-mono-tabular text-2xl font-bold text-ink">
-            {(usage?.totalProcessed ?? 0).toLocaleString()}
+            {stats.totalProcessed.toLocaleString()}
           </p>
           <p className="text-xs text-ink-secondary">All-time verified outputs</p>
         </div>
 
         <div className="rounded-xl border border-hairline bg-surface p-5 space-y-1">
-          <p className="text-xs text-ink-muted">Monthly Usage ({usage?.periodKey})</p>
+          <p className="text-xs text-ink-muted">Monthly Usage ({stats.periodKey})</p>
           <p className="font-mono-tabular text-2xl font-bold text-ink">
-            {usage?.monthlyUsed ?? 0} / {usage?.monthlyLimit ?? 50}
+            {stats.monthlyUsed} / {stats.monthlyLimit}
           </p>
-          <p className="text-xs text-ink-secondary">{usage?.remaining ?? 50} remaining this month</p>
+          <p className="text-xs text-ink-secondary">{stats.remaining} remaining this month</p>
         </div>
 
         <div className="rounded-xl border border-hairline bg-surface p-5 space-y-1">
-          <p className="text-xs text-ink-muted">Recent Batches</p>
-          <p className="font-mono-tabular text-2xl font-bold text-ink">{batches.length}</p>
-          <p className="text-xs text-ink-secondary">Persisted in PostgreSQL</p>
+          <p className="text-xs text-ink-muted">Saved Batches</p>
+          <p className="font-mono-tabular text-2xl font-bold text-ink">
+            {stats.totalBatches.toLocaleString()}
+          </p>
+          <p className="text-xs text-ink-secondary">
+            {batches.length > 0
+              ? `Showing ${batches.length} most recent`
+              : 'Persisted in PostgreSQL'}
+          </p>
         </div>
 
         <div className="rounded-xl border border-hairline bg-surface p-5 space-y-1">
@@ -272,36 +283,39 @@ export function DashboardPage() {
 
                 {batch.assets.length > 0 && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2">
-                    {batch.assets.map((asset) => (
-                      <div
-                        key={asset.id}
-                        className="px-3 py-2 rounded-lg bg-canvas border border-hairline flex items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-ink truncate">
-                            {asset.outputFilename}
-                          </p>
-                          <p className="font-mono-tabular text-[11px] text-ink-muted">
-                            {asset.outputWidth}×{asset.outputHeight} · {formatBytes(asset.outputBytes)}
-                          </p>
+                    {batch.assets.map((asset) => {
+                      const expired = isHistoryAssetExpired(asset);
+                      return (
+                        <div
+                          key={asset.id}
+                          className="px-3 py-2 rounded-lg bg-canvas border border-hairline flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-ink truncate">
+                              {asset.outputFilename}
+                            </p>
+                            <p className="font-mono-tabular text-[11px] text-ink-muted">
+                              {asset.outputWidth}×{asset.outputHeight} · {formatBytes(asset.outputBytes)}
+                            </p>
+                          </div>
+                          {asset.storageKey && !expired ? (
+                            <button
+                              type="button"
+                              disabled={busyId === asset.id}
+                              onClick={() => void handleDownloadCloudAsset(asset.id)}
+                              className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline shrink-0 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Retrieve</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-ink-muted shrink-0">
+                              {expired ? 'Expired' : 'Local export'}
+                            </span>
+                          )}
                         </div>
-                        {asset.storageKey ? (
-                          <button
-                            type="button"
-                            disabled={busyId === asset.id}
-                            onClick={() => void handleDownloadCloudAsset(asset.id)}
-                            className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline shrink-0 cursor-pointer"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Retrieve</span>
-                          </button>
-                        ) : (
-                          <span className="text-[11px] text-ink-muted shrink-0">
-                            Local export
-                          </span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

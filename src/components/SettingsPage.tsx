@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, Loader2 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { apiFetch } from '../platform';
 
 export function SettingsPage() {
   const { firebaseUser, account, getIdToken, refreshAccount, signOut, navigate, isOnline } = useApp();
@@ -62,7 +63,7 @@ export function SettingsPage() {
     setError(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/me/preferences', {
+      const res = await apiFetch('/api/me/preferences', {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -93,7 +94,7 @@ export function SettingsPage() {
     setError(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/account/export', {
+      const res = await apiFetch('/api/account/export', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) throw new Error('Unable to export account data.');
@@ -116,11 +117,14 @@ export function SettingsPage() {
     setError(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/account', {
+      const res = await apiFetch('/api/account', {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) throw new Error('Account deletion failed.');
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || 'Account deletion failed.');
+      }
       await signOut();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete account.');

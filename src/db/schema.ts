@@ -139,9 +139,25 @@ export const contactMessages = pgTable('contact_messages', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+export const uploadIntents = pgTable('upload_intents', {
+  id: text('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  batchId: text('batch_id').notNull(),
+  assetId: text('asset_id').notNull(),
+  storageKey: text('storage_key').notNull().unique(),
+  storageProvider: text('storage_provider').notNull(),
+  status: text('status').notNull().default('pending'),
+  cleanupEligibleAt: timestamp('cleanup_eligible_at', { withTimezone: true }).notNull(),
+  committedAt: timestamp('committed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   batches: many(imageBatches),
   assets: many(imageAssets),
+  uploadIntents: many(uploadIntents),
   usageEvents: many(usageEvents),
   subscriptions: many(subscriptions),
   auditLogs: many(auditLogs),
@@ -180,6 +196,13 @@ export const usageEventsRelations = relations(usageEvents, ({ one }) => ({
 export const subscriptionsRelations = relations(subscriptions, ({ one }) => ({
   owner: one(users, {
     fields: [subscriptions.userId],
+    references: [users.id],
+  }),
+}));
+
+export const uploadIntentsRelations = relations(uploadIntents, ({ one }) => ({
+  owner: one(users, {
+    fields: [uploadIntents.userId],
     references: [users.id],
   }),
 }));

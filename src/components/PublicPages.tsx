@@ -4,6 +4,7 @@ import { BRAND_CONFIG } from '../config/brand';
 import { PRICING_CONFIG, formatMinorCurrency } from '../config/plans';
 import { PUBLISHING_PRESETS } from '../config/presets';
 import { useApp } from '../context/AppContext';
+import { apiFetch } from '../platform';
 
 export function FeaturesPage() {
   const { navigate, setPresetJumpId } = useApp();
@@ -320,7 +321,7 @@ export function ContactPage() {
     setSubmitting(true);
     setError(null);
     try {
-      const res = await fetch('/api/contact', {
+      const res = await apiFetch('/api/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, email, subject, message }),

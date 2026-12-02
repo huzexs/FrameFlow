@@ -1,14 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
-import {
-  mapFirebaseAuthError,
-  registerWithEmail,
-  sendPasswordReset,
-  signInWithEmail,
-  signInWithGoogle,
-} from '../lib/firebase';
 import { BRAND_CONFIG } from '../config/brand';
 import { useApp } from '../context/AppContext';
+import { getAuthAdapter } from '../platform';
 
 type AuthMode = 'signin' | 'signup' | 'reset';
 
@@ -22,6 +16,10 @@ export function AuthPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const authAdapter = getAuthAdapter();
+  const canUseGoogleSignIn =
+    authAdapter.isNativeAdapter || authAdapter.supportsPopupSignIn;
+
   useEffect(() => {
     if (firebaseUser) {
       navigate('/dashboard');
@@ -33,15 +31,19 @@ export function AuthPage() {
       setError('Sign-in requires an internet connection. You can still process and export images offline in Workspace.');
       return;
     }
+    if (!canUseGoogleSignIn) {
+      setError('Google popup sign-in is unavailable in this app environment. Sign in with email and password below.');
+      return;
+    }
     setLoading(true);
     setError(null);
     setNotice(null);
     try {
-      await signInWithGoogle();
+      await authAdapter.signInWithGoogle();
       await refreshAccount();
       navigate('/dashboard');
     } catch (err) {
-      setError(mapFirebaseAuthError(err));
+      setError(authAdapter.mapAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -59,19 +61,19 @@ export function AuthPage() {
 
     try {
       if (mode === 'reset') {
-        await sendPasswordReset(email.trim());
+        await authAdapter.sendPasswordReset(email.trim());
         setNotice('If an account exists for that email, a password reset link has been sent.');
       } else if (mode === 'signup') {
-        await registerWithEmail(email.trim(), password, displayName);
+        await authAdapter.registerWithEmail(email.trim(), password, displayName);
         await refreshAccount();
         navigate('/workspace');
       } else {
-        await signInWithEmail(email.trim(), password);
+        await authAdapter.signInWithEmail(email.trim(), password);
         await refreshAccount();
         navigate('/dashboard');
       }
     } catch (err) {
-      setError(mapFirebaseAuthError(err));
+      setError(authAdapter.mapAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -158,21 +160,32 @@ export function AuthPage() {
         )}
 
         {/* Primary Google Sign-In */}
-        <button
-          type="button"
-          disabled={loading || !isOnline}
-          onClick={() => void handleGoogleSignIn()}
-          className="w-full min-h-11 py-3 px-4 rounded-lg border border-hairline bg-elevated text-sm font-semibold text-ink hover:border-accent flex items-center justify-center gap-2.5 disabled:opacity-50 cursor-pointer"
-        >
-          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-          <span>Continue with Google</span>
-        </button>
+        {canUseGoogleSignIn ? (
+          <>
+            <button
+              type="button"
+              disabled={loading || !isOnline}
+              onClick={() => void handleGoogleSignIn()}
+              className="w-full min-h-11 py-3 px-4 rounded-lg border border-hairline bg-elevated text-sm font-semibold text-ink hover:border-accent flex items-center justify-center gap-2.5 disabled:opacity-50 cursor-pointer"
+            >
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+              <span>Continue with Google</span>
+            </button>
 
-        <div className="relative flex items-center justify-center">
-          <span className="border-t border-hairline w-full" />
-          <span className="px-3 bg-surface text-xs text-ink-muted shrink-0">or use email</span>
-          <span className="border-t border-hairline w-full" />
-        </div>
+            <div className="relative flex items-center justify-center">
+              <span className="border-t border-hairline w-full" />
+              <span className="px-3 bg-surface text-xs text-ink-muted shrink-0">or use email</span>
+              <span className="border-t border-hairline w-full" />
+            </div>
+          </>
+        ) : (
+          <div
+            role="status"
+            className="rounded-lg border border-hairline bg-canvas p-3 text-xs text-ink-secondary"
+          >
+            Google popup sign-in is unavailable in this environment. Continue with email and password below.
+          </div>
+        )}
 
         <form onSubmit={(e) => void handleFormSubmit(e)} className="space-y-4">
           {mode === 'signup' && (

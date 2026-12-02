@@ -3,8 +3,9 @@ import react from '@vitejs/plugin-react';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {buildExternalApiUrlPattern} from './src/lib/pwaPolicy.ts';
 
 function buildSampleAssetManifestEntries(): Array<{url: string; revision: string}> {
   const imagesDir = path.resolve(__dirname, 'src/assets/images');
@@ -24,7 +25,11 @@ function buildSampleAssetManifestEntries(): Array<{url: string; revision: string
     });
 }
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const viteEnv = loadEnv(mode, process.cwd(), 'VITE_');
+  const rawApiBaseUrl = process.env.VITE_API_BASE_URL ?? viteEnv.VITE_API_BASE_URL;
+  const externalApiUrlPattern = buildExternalApiUrlPattern(rawApiBaseUrl, process.env.APP_URL);
+
   return {
     plugins: [
       react(),
@@ -60,16 +65,24 @@ export default defineConfig(() => {
           additionalManifestEntries: buildSampleAssetManifestEntries(),
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [
-            /^\/api\//,
+            /^\/api(?:\/|$)/,
             /^\/__\//,
             /^\/assets\//,
             /^\/src\//,
             /^\/[^/?]+\.[^/]+$/,
           ],
           runtimeCaching: [
-            // Strict cache exclusions: API, authentication, billing, and private cloud storage
+            // Strict cache exclusions: API (same-origin & external VITE_API_BASE_URL), authentication, billing, and private cloud storage
+            ...(externalApiUrlPattern
+              ? [
+                  {
+                    urlPattern: externalApiUrlPattern,
+                    handler: 'NetworkOnly' as const,
+                  },
+                ]
+              : []),
             {
-              urlPattern: ({url}) => url.pathname.startsWith('/api/'),
+              urlPattern: ({url}) => url.pathname === '/api' || url.pathname.startsWith('/api/'),
               handler: 'NetworkOnly',
             },
             {

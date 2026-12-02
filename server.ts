@@ -12,22 +12,45 @@ import { requireAuth, type AuthRequest } from './src/server/authMiddleware.ts';
 import { createCorsMiddleware, parseAllowedOrigins } from './src/server/cors.ts';
 import { createRateLimiter } from './src/server/rateLimit.ts';
 import {
+  SAFE_STORAGE_IDENTIFIER_REGEX,
   createPresignedDownloadUrl,
   createPresignedUploadUrl,
-  buildPrivateObjectKey,
-  deleteStoredObject,
+  headStoredObject,
+  removeStoredObjectSafely,
+  resolveStorageProvider,
 } from './src/server/storage.ts';
+import {
+  executeAbandonUploadIntents,
+  executeAssetDownload,
+  executeCronCleanup,
+  executeDeleteAccount,
+  executeDeleteAsset,
+  executeDeleteBatch,
+  executePresignUpload,
+  verifyBatchAssetsBeforePersist,
+} from './src/server/storageWorkflow.ts';
+import { executeListBatches } from './src/server/historyWorkflow.ts';
 import {
   clearAssetStorageKeys,
   createBatchWithUsage,
   deleteOwnedAsset,
   deleteOwnedBatch,
+  deleteUploadIntentsByIds,
+  deleteUploadIntentsByStorageKeys,
   exportAllUserData,
-  findExpiredStoredAssets,
+  findExpiredStoredAssetsBatch,
+  findStalePendingUploadIntentsBatch,
   getMonthlyUsageCount,
   getOwnedAsset,
+  getOwnedBatchWithAssets,
+  getTotalBatchCount,
   getTotalProcessedCount,
+  listOwnedPendingUploadIntentsForBatch,
   listUserBatches,
+  listUserBatchesPage,
+  listUserPendingUploadIntentsBatch,
+  listUserStoredAssetKeysBatch,
+  recordPendingUploadIntent,
 } from './src/db/batches.ts';
 import {
   deleteUserAccountRecord,
@@ -117,7 +140,7 @@ app.get('/api/public/config', (_req, res) => {
       stripeEnabled: flags.stripeEnabled,
       paystackEnabled: flags.paystackEnabled,
       primaryBillingProvider: flags.primaryBillingProvider,
-      retentionDays: flags.retentionDays,
+      retentionPolicy: flags.retentionPolicy,
     },
     pricing: {
       currency: PRICING_CONFIG.currency,
@@ -156,11 +179,12 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
     const effectiveTier = getEffectivePlanTier(dbUser.planTier, dbUser.premiumUntil);
     const plan = PRICING_CONFIG.plans[effectiveTier];
     const periodKey = getUsagePeriodKey();
-    const [monthlyUsed, totalProcessed, subscription, batches] = await Promise.all([
+    const [monthlyUsed, totalProcessed, totalBatches, subscription, batches] = await Promise.all([
       getMonthlyUsageCount(dbUser.id, periodKey),
       getTotalProcessedCount(dbUser.id),
+      getTotalBatchCount(dbUser.id),
       getUserActiveSubscription(dbUser.id),
-      listUserBatches(dbUser.id, 15),
+      listUserBatches(dbUser.id, 6),
     ]);
 
     res.json({
@@ -186,6 +210,7 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
         monthlyLimit: plan.monthlyImageLimit,
         remaining: Math.max(0, plan.monthlyImageLimit - monthlyUsed),
         totalProcessed,
+        totalBatches,
       },
       subscription,
       batches,
@@ -222,8 +247,8 @@ app.patch('/api/me/preferences', requireAuth, async (req: AuthRequest, res) => {
 
 // Presigned S3/R2 upload URL (when object storage is configured)
 const presignUploadSchema = z.object({
-  batchId: z.string().min(4).max(100),
-  assetId: z.string().min(4).max(100),
+  batchId: z.string().regex(SAFE_STORAGE_IDENTIFIER_REGEX),
+  assetId: z.string().regex(SAFE_STORAGE_IDENTIFIER_REGEX),
   format: z.enum(['jpeg', 'png', 'webp']),
   contentLength: z.number().int().positive().max(55 * 1024 * 1024),
 });
@@ -234,40 +259,40 @@ app.post('/api/storage/presign-upload', requireAuth, async (req: AuthRequest, re
     return res.status(400).json({ error: 'Invalid upload request.' });
   }
 
-  const dbUser = req.dbUser!;
-  const effectiveTier = getEffectivePlanTier(dbUser.planTier, dbUser.premiumUntil);
-  const plan = PRICING_CONFIG.plans[effectiveTier];
-  if (parsed.data.contentLength > plan.maxFileSizeBytes) {
-    return res.status(400).json({ error: 'Output exceeds plan file size limit.' });
-  }
-
-  const ext = parsed.data.format === 'jpeg' ? 'jpg' : parsed.data.format;
-  const contentType = `image/${parsed.data.format}`;
-  const key = buildPrivateObjectKey({
-    userUid: dbUser.uid,
-    batchId: parsed.data.batchId,
-    assetId: parsed.data.assetId,
-    extension: ext,
-  });
-
   try {
-    const presigned = await createPresignedUploadUrl({
-      key,
-      contentType,
-      contentLength: parsed.data.contentLength,
+    const result = await executePresignUpload(req.dbUser!, parsed.data, {
+      getMonthlyUsageCount,
+      createPresignedUploadUrl,
+      recordPendingUploadIntent,
     });
-    if (!presigned.enabled) {
-      return res.json({ enabled: false, storageKey: null });
-    }
-    return res.json({
-      enabled: true,
-      storageKey: key,
-      uploadUrl: presigned.url,
-      expiresInSeconds: presigned.expiresInSeconds,
-    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Presign upload error:', error);
     return res.status(500).json({ error: 'Unable to prepare cloud upload URL.' });
+  }
+});
+
+const abandonUploadSchema = z.object({
+  batchId: z.string().regex(SAFE_STORAGE_IDENTIFIER_REGEX),
+  assetIds: z.array(z.string().regex(SAFE_STORAGE_IDENTIFIER_REGEX)).max(100).optional(),
+});
+
+app.post('/api/storage/abandon-upload', requireAuth, async (req: AuthRequest, res) => {
+  const parsed = abandonUploadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid upload cleanup request.' });
+  }
+
+  try {
+    const result = await executeAbandonUploadIntents(req.dbUser!.id, parsed.data, {
+      listOwnedPendingUploadIntentsForBatch,
+      removeStoredObject: removeStoredObjectSafely,
+      deleteUploadIntentsByIds,
+    });
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error('Abandon upload cleanup error:', error);
+    return res.status(500).json({ error: 'Unable to clean up pending uploads right now.' });
   }
 });
 
@@ -296,6 +321,7 @@ app.post('/api/batches/check-quota', requireAuth, async (req: AuthRequest, res) 
 });
 
 const batchRecordSchema = z.object({
+  batchId: z.string().regex(SAFE_STORAGE_IDENTIFIER_REGEX).optional(),
   idempotencyKey: z.string().min(8).max(128),
   title: z.string().trim().min(1).max(120),
   presetId: z.string().trim().min(1).max(80),
@@ -313,7 +339,7 @@ const batchRecordSchema = z.object({
   assets: z
     .array(
       z.object({
-        id: z.string().min(4).max(100),
+        id: z.string().regex(SAFE_STORAGE_IDENTIFIER_REGEX),
         originalFilename: z.string().min(1).max(255),
         outputFilename: z.string().min(1).max(255),
         originalMime: z.string().min(1).max(80),
@@ -340,18 +366,31 @@ app.post('/api/batches', requireAuth, async (req: AuthRequest, res) => {
     return res.status(400).json({ error: 'Invalid batch metadata payload.' });
   }
   const dbUser = req.dbUser!;
+  const { batchId, ...batchPayload } = parsed.data;
+  const flags = getCapabilityFlags();
 
-  // Ensure any provided storageKey strictly belongs to the signed-in user prefix
-  for (const asset of parsed.data.assets) {
-    if (asset.storageKey && !asset.storageKey.startsWith(`users/${dbUser.uid}/`)) {
-      return res.status(403).json({ error: 'Unauthorized storage key prefix.' });
+  try {
+    const verification = await verifyBatchAssetsBeforePersist(
+      dbUser,
+      { batchId, assets: batchPayload.assets },
+      {
+        storageEnabled: flags.storageEnabled,
+        expectedStorageProvider: resolveStorageProvider(env.S3_ENDPOINT),
+        headStoredObject,
+      }
+    );
+    if (verification.ok === false) {
+      return res.status(verification.status).json({ error: verification.error });
     }
+  } catch (error) {
+    console.error('Object verification failed:', error);
+    return res.status(503).json({ error: 'Unable to verify stored cloud objects right now.' });
   }
 
   try {
     const result = await createBatchWithUsage({
       userId: dbUser.id,
-      ...parsed.data,
+      ...batchPayload,
     });
     if (!dbUser.onboardingCompleted) {
       await updateUserPreferences(dbUser.id, { onboardingCompleted: true }).catch(() => undefined);
@@ -366,8 +405,15 @@ app.post('/api/batches', requireAuth, async (req: AuthRequest, res) => {
 
 app.get('/api/batches', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const batches = await listUserBatches(req.dbUser!.id, 50);
-    return res.json({ batches });
+    const result = await executeListBatches(
+      req.dbUser!.id,
+      {
+        cursor: req.query.cursor,
+        limit: req.query.limit,
+      },
+      { listUserBatchesPage }
+    );
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('List batches failed:', error);
     return res.status(500).json({ error: 'Unable to load batch history.' });
@@ -376,23 +422,11 @@ app.get('/api/batches', requireAuth, async (req: AuthRequest, res) => {
 
 app.get('/api/assets/:id/download', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const asset = await getOwnedAsset(req.dbUser!.id, req.params.id);
-    if (!asset) {
-      return res.status(404).json({ error: 'Export asset not found.' });
-    }
-    if (!asset.storageKey) {
-      return res.status(404).json({
-        error: 'Cloud object storage was not enabled for this export. Re-process in the workspace to download.',
-      });
-    }
-    const presigned = await createPresignedDownloadUrl({
-      key: asset.storageKey,
-      downloadFilename: asset.outputFilename,
+    const result = await executeAssetDownload(req.dbUser!.id, req.params.id, {
+      getOwnedAsset,
+      createPresignedDownloadUrl,
     });
-    if (!presigned.enabled) {
-      return res.status(503).json({ error: 'Object storage is not currently configured.' });
-    }
-    return res.json({ url: presigned.url, expiresInSeconds: presigned.expiresInSeconds });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Presign download failed:', error);
     return res.status(500).json({ error: 'Unable to generate download link.' });
@@ -401,17 +435,14 @@ app.get('/api/assets/:id/download', requireAuth, async (req: AuthRequest, res) =
 
 app.delete('/api/assets/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const deleted = await deleteOwnedAsset(req.dbUser!.id, req.params.id);
-    if (!deleted) {
-      return res.status(404).json({ error: 'Image asset not found.' });
-    }
-    if (deleted.storageKey) {
-      await deleteStoredObject(deleted.storageKey).catch((err) =>
-        console.warn('Object deletion warning:', err)
-      );
-    }
-    await recordAuditLog(req.dbUser!.id, 'asset.deleted', { assetId: req.params.id });
-    return res.json({ ok: true });
+    const result = await executeDeleteAsset(req.dbUser!.id, req.params.id, {
+      getOwnedAsset,
+      removeStoredObject: removeStoredObjectSafely,
+      deleteOwnedAsset,
+      deleteUploadIntentsByStorageKeys,
+      recordAuditLog,
+    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Delete asset failed:', error);
     return res.status(500).json({ error: 'Unable to delete asset.' });
@@ -420,19 +451,15 @@ app.delete('/api/assets/:id', requireAuth, async (req: AuthRequest, res) => {
 
 app.delete('/api/batches/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const result = await deleteOwnedBatch(req.dbUser!.id, req.params.id);
-    if (!result.batch) {
-      return res.status(404).json({ error: 'Batch not found.' });
-    }
-    for (const asset of result.assets) {
-      if (asset.storageKey) {
-        await deleteStoredObject(asset.storageKey).catch((err) =>
-          console.warn('Object deletion warning:', err)
-        );
-      }
-    }
-    await recordAuditLog(req.dbUser!.id, 'batch.deleted', { batchId: req.params.id });
-    return res.json({ ok: true });
+    const result = await executeDeleteBatch(req.dbUser!.id, req.params.id, {
+      getOwnedBatchWithAssets,
+      removeStoredObject: removeStoredObjectSafely,
+      clearAssetStorageKeys,
+      deleteOwnedBatch,
+      deleteUploadIntentsByStorageKeys,
+      recordAuditLog,
+    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Delete batch failed:', error);
     return res.status(500).json({ error: 'Unable to delete batch.' });
@@ -530,24 +557,26 @@ app.get('/api/account/export', requireAuth, async (req: AuthRequest, res) => {
 
 app.delete('/api/account', requireAuth, strictLimiter, async (req: AuthRequest, res) => {
   try {
-    const batches = await listUserBatches(req.dbUser!.id, 200);
-    for (const batch of batches) {
-      for (const asset of batch.assets) {
-        if (asset.storageKey) {
-          await deleteStoredObject(asset.storageKey).catch(() => undefined);
-        }
+    const result = await executeDeleteAccount(
+      { id: req.dbUser!.id, uid: req.dbUser!.uid },
+      {
+        listUserStoredAssetKeysBatch,
+        listUserPendingUploadIntentsBatch,
+        removeStoredObject: removeStoredObjectSafely,
+        clearAssetStorageKeys,
+        deleteUploadIntentsByIds,
+        recordAuditLog,
+        deleteUserAccountRecord,
       }
-    }
-    await recordAuditLog(req.dbUser!.id, 'account.deleted', { uid: req.dbUser!.uid });
-    await deleteUserAccountRecord(req.dbUser!.id);
-    return res.json({ ok: true });
+    );
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Account deletion failed:', error);
     return res.status(500).json({ error: 'Unable to delete account.' });
   }
 });
 
-// Fail-closed scheduled retention cleanup endpoint
+// Fail-closed scheduled retention & orphaned-upload cleanup endpoint
 app.post('/api/cron/cleanup', async (req, res) => {
   const secret = process.env.CRON_SECRET;
   const authHeader = req.header('authorization') ?? '';
@@ -562,16 +591,14 @@ app.post('/api/cron/cleanup', async (req, res) => {
   }
 
   try {
-    const expired = await findExpiredStoredAssets();
-    const clearedIds: string[] = [];
-    for (const asset of expired) {
-      if (asset.storageKey) {
-        await deleteStoredObject(asset.storageKey).catch(() => undefined);
-        clearedIds.push(asset.id);
-      }
-    }
-    await clearAssetStorageKeys(clearedIds);
-    return res.json({ ok: true, cleanedCount: clearedIds.length });
+    const result = await executeCronCleanup({
+      findExpiredStoredAssetsBatch,
+      findStalePendingUploadIntentsBatch,
+      removeStoredObject: removeStoredObjectSafely,
+      clearAssetStorageKeys,
+      deleteUploadIntentsByIds,
+    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Cron cleanup failed:', error);
     return res.status(500).json({ error: 'Retention cleanup failed.' });
